@@ -18,8 +18,10 @@ internal static class NativeClipboard
     {
         private readonly List<FormatData> formats = [];
         private bool disposed;
+        private bool valid = true;
+        private Version version;
 
-        internal static Snapshot Capture()
+        internal static Snapshot Capture(CancellationToken cancellation)
         {
             var snapshot = new Snapshot();
             try
@@ -27,6 +29,7 @@ internal static class NativeClipboard
                 uint format = 0;
                 while (true)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     Marshal.SetLastPInvokeError(0);
                     format = EnumClipboardFormats(format);
                     if (format == 0)
@@ -37,12 +40,15 @@ internal static class NativeClipboard
                     // OWNERDISPLAY 只有窗口绘制协议，没有可转移的数据句柄。
                     if (format == 0x80) continue;
                     var source = GetClipboardData(format);
-                    if (source == 0) throw new Win32Exception(Marshal.GetLastPInvokeError(), $"无法读取剪贴板格式 0x{format:X}。");
+                    // 枚举也会返回没有 Win32 数据句柄的 OLE / 未物化延迟格式（如 FileContents）。
+                    // 跳过没有可复制句柄的条目，继续备份其余原始格式。
+                    if (source == 0) continue;
                     var copy = format is 14 or 0x8E ? CopyEnhMetaFileW(source, null)
                         : OleDuplicateData(source, (ushort)(format switch { 0x82 => 2u, 0x83 => 3u, _ => format }), 0);
                     if (copy == 0) throw new InvalidOperationException($"无法保存剪贴板格式 0x{format:X}。");
                     snapshot.formats.Add(new(format, copy));
                 }
+                snapshot.version = CurrentVersion;
                 return snapshot;
             }
             catch { snapshot.Dispose(); throw; }
@@ -51,6 +57,7 @@ internal static class NativeClipboard
         internal async Task<bool> Restore(Version? expectedVersion = null)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (!valid) return false;
             using var access = await Open(CancellationToken.None);
             // 比较与恢复在同一次剪贴板锁内完成，避免覆盖用户随后复制的内容。
             if (expectedVersion is { } version && CurrentVersion != version) return false;
@@ -64,6 +71,9 @@ internal static class NativeClipboard
             disposed = true;
             return true;
         }
+
+        internal void ValidateForReplacement() => ValidateForReplacement(CurrentVersion);
+        internal void ValidateForReplacement(Version current) => valid &= version == current;
 
         public void Dispose()
         {
@@ -102,11 +112,12 @@ internal static class NativeClipboard
 
     internal static async Task<Snapshot> Capture(CancellationToken cancellation = default)
     {
-        using var access = await Open(cancellation);
-        return Snapshot.Capture();
+        // 后台备份只读，不创建或使用 UI 线程负责接收剪贴板消息的所有者窗口。
+        using var access = await Open(cancellation, forWrite: false);
+        return Snapshot.Capture(cancellation);
     }
 
-    internal static async Task<Version> WriteText(string text, CancellationToken cancellation = default)
+    internal static async Task<Version> WriteText(string text, CancellationToken cancellation = default, Snapshot? original = null)
     {
         // 先分配完整数据，再修改剪贴板；文本必须以 UTF-16 NUL 结尾。
         var bytes = Encoding.Unicode.GetBytes(text + '\0');
@@ -118,6 +129,8 @@ internal static class NativeClipboard
         finally { GlobalUnlock(data.Handle); }
         using (await Open(cancellation))
         {
+            // 翻译期间用户可能再次复制；在同一次系统锁内校验，过期快照不得恢复。
+            original?.ValidateForReplacement(CurrentVersion);
             if (!EmptyClipboard() || SetClipboardData(UnicodeText, data.Handle) == 0) throw new Win32Exception();
             data.Handle = 0;
         }
@@ -150,9 +163,9 @@ internal static class NativeClipboard
         public void Dispose() => CloseClipboard();
     }
 
-    private static async Task<Access> Open(CancellationToken cancellation)
+    private static async Task<Access> Open(CancellationToken cancellation, bool forWrite = true)
     {
-        if (owner == 0)
+        if (forWrite && owner == 0)
         {
             // 进程生命周期内保留一个 UI 线程的消息窗口。空所有者会导致 SetClipboardData 失败。
             owner = CreateWindowExW(0, "STATIC", "Sayso.Clipboard", 0, 0, 0, 0, 0, -3, 0, 0, 0);
@@ -161,7 +174,7 @@ internal static class NativeClipboard
         for (var attempt = 0; ; attempt++)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (OpenClipboard(owner)) return new Access();
+            if (OpenClipboard(forWrite ? owner : 0)) return new Access();
             var error = Marshal.GetLastPInvokeError();
             // 系统剪贴板是跨进程互斥资源；只对短暂占用做有界等待。
             if (error != 5 || attempt == 19) throw new Win32Exception(error, "暂时无法访问系统剪贴板。");

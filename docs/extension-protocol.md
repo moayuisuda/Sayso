@@ -207,7 +207,7 @@ Sayso 在每个扩展的上下文中注入全局对象 `sayso`。块、数据、
 | `sayso.store.delete(collection, key)` | `store` | 删除一条记录 |
 | `await sayso.store.list(collection)` | `store` | 读取集合中的全部记录（含本次已执行的写入） |
 | `sayso.speak(text, language)` | — | 自动朗读；用户关闭了「自动朗读」时不发声 |
-| `await sayso.llm(system, user)` | `llm` | 用用户配置的模型与思考强度补全，返回模型输出的文本；当前有背景（见 `sayso.context.set`）时，core 会把它附在 `system` 之后。未配置模型或调用失败时抛出异常 |
+| `await sayso.llm(system, user)` | `llm` | 用用户配置的模型补全，默认关闭思考，返回模型输出的文本；当前有背景（见 `sayso.context.set`）时，core 会把它附在 `system` 之后。未配置模型或调用失败时抛出异常 |
 | `sayso.publish({ type: "translated", output, pairs, context, card })` | `publish` | 处理 `input` 时广播 `translated` hook，见下文 |
 | `sayso.context.set(text)` | `context` | 替换提供给语音识别与翻译模型的背景，下一次录音与模型请求生效；超过 400 字时截断。只保存在内存中，多个扩展设置时以最后一次为准，声明了该能力的扩展被停用时清空 |
 | `sayso.text.mayContainNative(text)` | — | 文本是否可能夹杂本地语言；纯目标语言的文本可以跳过模型调用 |

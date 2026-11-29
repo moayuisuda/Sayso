@@ -5,7 +5,7 @@ using Sayso.Platform;
 
 namespace Sayso;
 
-/// <summary>以真实位域图片和 WinUI 输入框验证剪贴板备份、粘贴与原图恢复。</summary>
+/// <summary>以真实混合格式、延迟格式和 WinUI 输入框验证剪贴板备份、粘贴与恢复。</summary>
 internal static class ClipboardChecks
 {
     internal static async Task MixedFormatsAndConcurrentCopy()
@@ -25,6 +25,7 @@ internal static class ClipboardChecks
             try
             {
                 if (!EmptyClipboard()) throw new Win32Exception();
+                SetUnrenderedFormat();
                 SetBytes(13, Encoding.Unicode.GetBytes("原始文字 괜찮아\0"));
                 SetBytes(15, fileList);
                 SetBytes(binary, [0, 255, 128, 0, 17, 254, 1]);
@@ -76,6 +77,7 @@ internal static class ClipboardChecks
             try
             {
                 if (!EmptyClipboard()) throw new Win32Exception();
+                SetUnrenderedFormat();
                 var memory = GlobalAlloc(2, (nuint)bitmap.Length);
                 if (memory == 0) throw new Win32Exception();
                 try
@@ -93,7 +95,8 @@ internal static class ClipboardChecks
             if (!IsClipboardFormatAvailable(2)) throw new Exception("Expected the system-derived Bitmap format.");
 
             await target.Show();
-            var delivery = await ClipboardService.Insert("Sayso 输入检查 괜찮아", target.Handle, CancellationToken.None);
+            using var backup = await ReadyBackup();
+            var delivery = await ClipboardService.Insert("Sayso 输入检查 괜찮아", target.Handle, CancellationToken.None, backup);
             if (delivery != "inserted" || input.Text != "Sayso 输入检查 괜찮아") throw new Exception($"Paste failed: {delivery}, text={input.Text}");
 
             var actual = await ReadBytes(handle, 17);
@@ -104,6 +107,152 @@ internal static class ClipboardChecks
             await original.Restore();
         }
     }
+
+    internal static async Task BackupFailureDoesNotBlockDelivery()
+    {
+        using var original = await ClipboardService.Snapshot();
+        using var target = new InputTestWindow();
+        try
+        {
+            await target.Show();
+            const string text = "备份未完成仍可输入 🍎";
+            await WithoutSnapshot(async backup =>
+            {
+                var delivery = await ClipboardService.Insert(text, target.Handle, CancellationToken.None, backup);
+                if (delivery != "inserted" || target.Input.Text != text || (await NativeClipboard.ReadText()).Text != text)
+                    throw new Exception("Snapshot failure blocked insertion or restored an incomplete snapshot.");
+            });
+
+            target.Input.SelectAll();
+            await WithoutSnapshot(async backup =>
+            {
+                if (await ClipboardService.ReadSelection(CancellationToken.None, backup) != text)
+                    throw new Exception("Snapshot failure blocked selection capture.");
+            });
+
+            await WithoutSnapshot(async backup =>
+            {
+                var delivery = await ClipboardService.Insert(text, 0, CancellationToken.None, backup);
+                if (delivery != "copiedToClipboard" || (await NativeClipboard.ReadText()).Text != text)
+                    throw new Exception("Snapshot failure blocked clipboard-only delivery.");
+            });
+
+            using var failed = new ClipboardBackup(Task.FromException<NativeClipboard.Snapshot?>(new Win32Exception(5)), new());
+            if (await ClipboardService.Insert(text, 0, CancellationToken.None, failed) != "copiedToClipboard")
+                throw new Exception("A failed backup blocked clipboard delivery.");
+
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            try
+            {
+                await ClipboardService.Insert("不应写入", target.Handle, cancelled.Token);
+                throw new Exception("Cancellation was swallowed by clipboard preservation.");
+            }
+            catch (OperationCanceledException) { }
+            if ((await NativeClipboard.ReadText()).Text != text)
+                throw new Exception("A cancelled operation changed the clipboard.");
+        }
+        finally { await original.Restore(); }
+    }
+
+    internal static async Task PreparedBackupDoesNotRestoreStaleContents()
+    {
+        using var original = await ClipboardService.Snapshot();
+        using var target = new InputTestWindow();
+        try
+        {
+            await ClipboardService.Copy("录音开始时的剪贴板");
+            using var backup = await ReadyBackup();
+            await ClipboardService.Copy("翻译期间用户复制的新内容");
+            await target.Show();
+            const string text = "译文输入";
+            var delivery = await ClipboardService.Insert(text, target.Handle, CancellationToken.None, backup);
+            if (delivery != "inserted" || target.Input.Text != text || (await NativeClipboard.ReadText()).Text != text)
+                throw new Exception("An outdated prepared snapshot overwrote the clipboard after insertion.");
+        }
+        finally { await original.Restore(); }
+    }
+
+    internal static async Task RestoreFailureDoesNotFailInsertion()
+    {
+        using var original = await ClipboardService.Snapshot();
+        using var target = new InputTestWindow();
+        using var release = new ManualResetEventSlim();
+        Task? blocker = null;
+        const string text = "恢复失败仍算输入成功";
+        // 粘贴完成后由另一线程占用真实剪贴板，让恢复失败而不影响之前的写入和粘贴。
+        target.Input.TextChanged += (_, _) =>
+        {
+            if (target.Input.Text != text || blocker is not null) return;
+            blocker = Task.Run(() => HoldClipboard(release));
+        };
+        try
+        {
+            await ClipboardService.Copy("粘贴前的内容");
+            using var backup = await ReadyBackup();
+            await target.Show();
+            var delivery = await ClipboardService.Insert(text, target.Handle, CancellationToken.None, backup);
+            release.Set();
+            if (blocker is null) throw new Exception("The paste did not reach the input window.");
+            await blocker;
+            if (delivery != "inserted" || target.Input.Text != text || (await NativeClipboard.ReadText()).Text != text)
+                throw new Exception("Clipboard restoration failure changed the successful insertion result.");
+        }
+        finally
+        {
+            release.Set();
+            if (blocker is not null) await blocker;
+            await original.Restore();
+        }
+    }
+
+    private static async Task<ClipboardBackup> ReadyBackup() =>
+        new(Task.FromResult<NativeClipboard.Snapshot?>(await ClipboardService.Snapshot()), new());
+
+    private static async Task WithoutSnapshot(Func<ClipboardBackup, Task> operation)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 阻止备份在交付前完成；交付必须独立完成，不能等待这项后台任务。
+        var capture = Task.Run<NativeClipboard.Snapshot?>(async () =>
+        {
+            await release.Task;
+            return await ClipboardService.Snapshot();
+        });
+        using var backup = new ClipboardBackup(capture, new());
+        Task? delivery = null;
+        try
+        {
+            delivery = operation(backup);
+            await delivery.WaitAsync(TimeSpan.FromSeconds(3));
+            if (capture.IsCompleted) throw new Exception("The clipboard backup finished before delivery.");
+            var text = (await NativeClipboard.ReadText()).Text;
+            release.SetResult();
+            await capture;
+            if ((await NativeClipboard.ReadText()).Text != text)
+                throw new Exception("A late backup changed the clipboard after delivery.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await capture;
+            if (delivery is not null) await delivery;
+        }
+    }
+
+    private static void HoldClipboard(ManualResetEventSlim release)
+    {
+        for (var attempt = 0; !OpenClipboard(0); attempt++)
+        {
+            if (attempt == 99) throw new Win32Exception();
+            Thread.Sleep(10);
+        }
+        try
+        {
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Clipboard check did not release its lock.");
+        }
+        finally { CloseClipboard(); }
+    }
+
     [DllImport("user32", SetLastError = true)] private static extern bool OpenClipboard(nint window);
     [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint RegisterClipboardFormatW(string name);
     [DllImport("user32")] private static extern bool IsClipboardFormatAvailable(uint format);
@@ -116,6 +265,16 @@ internal static class ClipboardChecks
     [DllImport("kernel32", SetLastError = true)] private static extern nint GlobalLock(nint memory);
     [DllImport("kernel32")] private static extern bool GlobalUnlock(nint memory);
     [DllImport("kernel32")] private static extern nint GlobalFree(nint memory);
+
+    private static void SetUnrenderedFormat()
+    {
+        var format = RegisterClipboardFormatW("FileContents");
+        if (format == 0) throw new Win32Exception();
+        // 真实发布一个延迟格式，但所有者不提供数据，重现“可枚举却无句柄”的剪贴板。
+        SetClipboardData(format, 0);
+        if (GetClipboardData(format) != 0 || !IsClipboardFormatAvailable(format))
+            throw new Exception("Expected an advertised clipboard format without a readable Win32 handle.");
+    }
 
     private static void SetBytes(uint format, byte[] bytes)
     {

@@ -11,41 +11,6 @@ pub use provider::*;
 
 use crate::error::CoreError;
 
-/// 模型思考强度。翻译短句不需要深度推理，降低强度可明显缩短延迟。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Enum)]
-#[serde(rename_all = "camelCase")]
-pub enum ReasoningLevel {
-    /// 不发送思考参数，使用模型默认行为。适用于不认识思考参数的服务。
-    ModelDefault,
-    None,
-    Low,
-    Medium,
-    High,
-}
-
-impl ReasoningLevel {
-    /// OpenAI 兼容协议的标准 `reasoning_effort` 取值。
-    fn openai_effort(self) -> Option<&'static str> {
-        match self {
-            Self::ModelDefault => None,
-            Self::None => Some("none"),
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
-        }
-    }
-
-    /// Anthropic `output_config.effort` 取值。当前 Claude 模型无法完全关闭思考，`None` 取最低档。
-    fn anthropic_effort(self) -> Option<&'static str> {
-        match self {
-            Self::ModelDefault => None,
-            Self::None | Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
-        }
-    }
-}
-
 /// 在扩展的系统提示词后附上用户的翻译背景，让所有扩展的模型请求都据此理解专业词汇；背景为空时原样返回。
 pub fn with_user_context(system: &str, context: &str) -> String {
     let context = context.trim();
@@ -67,11 +32,10 @@ pub enum WireFormat {
 /// 一个 LLM 端点的完整连接信息。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
-    pub wire_format: WireFormat,
+    pub provider: LlmProvider,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    pub reasoning: ReasoningLevel,
 }
 
 impl Endpoint {
@@ -82,7 +46,7 @@ impl Endpoint {
     }
 
     pub async fn complete(&self, http: &reqwest::Client, system: &str, user: &str) -> Result<String, CoreError> {
-        match self.wire_format {
+        match self.provider.wire_format() {
             WireFormat::OpenAICompatible => openai::complete(self, http, system, user).await,
             WireFormat::Anthropic => anthropic::complete(self, http, system, user).await,
         }
@@ -127,7 +91,100 @@ fn request_error(error: reqwest::Error) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn respond_once(status: &str, response: Value) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = response.to_string();
+        let status = status.to_owned();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let body = serde_json::from_slice(&body).unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len(),
+            );
+            reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            (request, body)
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn every_provider_sends_an_explicit_non_thinking_request() {
+        use LlmProvider::*;
+        let cases = [
+            (Openai, "reasoning_effort", json!("none")),
+            (Claude, "thinking", json!({"type": "between_tools"})),
+            (Deepseek, "thinking", json!({"type": "disabled"})),
+            (Doubao, "thinking", json!({"type": "disabled"})),
+            (Bailian, "enable_thinking", json!(false)),
+            (Kimi, "thinking", json!({"type": "disabled"})),
+            (Zhipu, "thinking", json!({"type": "disabled"})),
+            (Gemini, "reasoning_effort", json!("none")),
+            (Openrouter, "reasoning", json!({"enabled": false})),
+            (Ollama, "reasoning_effort", json!("none")),
+            (Custom, "reasoning_effort", json!("none")),
+        ];
+        assert_eq!(cases.len(), LlmProvider::ALL.len());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (provider, field, expected) in cases {
+            let (base_url, server) = respond_once(
+                "200 OK",
+                json!({
+                    "choices": [{"message": {"content": "翻译结果"}}],
+                    "content": [{"type": "text", "text": "翻译结果"}],
+                }),
+            )
+            .await;
+            let endpoint =
+                Endpoint { provider, base_url, api_key: "test-key".into(), model: provider.default_model().into() };
+            assert_eq!(endpoint.complete(&http, "Translate", "原文").await.unwrap(), "翻译结果");
+            let (request, body) = server.await.unwrap();
+            let path = if provider == Claude { "/messages" } else { "/chat/completions" };
+            assert!(request.starts_with(&format!("POST {path} ")), "{provider:?}: {request}");
+            assert_eq!(body["model"], endpoint.model);
+            assert_eq!(body[field], expected, "{provider:?}: {body}");
+            assert!(body.get("output_config").is_none(), "{provider:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_non_thinking_requests_keep_the_service_error() {
+        let (base_url, server) =
+            respond_once("400 Bad Request", json!({"error": {"message": "thinking.type.disabled is not supported"}}))
+                .await;
+        let endpoint = Endpoint {
+            provider: LlmProvider::Claude,
+            base_url,
+            api_key: "test-key".into(),
+            model: "claude-opus-5-5".into(),
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = endpoint.complete(&http, "Translate", "原文").await.unwrap_err().to_string();
+        assert!(error.contains("400") && error.contains("not supported"), "{error}");
+        let (_, body) = server.await.unwrap();
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert!(body.get("output_config").is_none());
+    }
 
     #[tokio::test]
     async fn request_errors_include_the_transport_failure() {

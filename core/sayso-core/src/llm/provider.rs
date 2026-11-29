@@ -1,6 +1,6 @@
 use super::WireFormat;
 
-/// 内置的 LLM 服务预设。只提供协议、默认地址与默认模型，用户可在设置中覆盖地址和模型。
+/// 内置的 LLM 服务预设与请求策略，用户可在设置中覆盖地址和模型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, uniffi::Enum)]
 #[serde(rename_all = "camelCase")]
 pub enum LlmProvider {
@@ -83,6 +83,24 @@ impl LlmProvider {
         }
     }
 
+    /// 各服务的关闭思考参数不同，必须发送明确的关闭指令，不能以低强度代替。
+    pub(super) fn disable_thinking(self, model: &str, body: &mut serde_json::Value) {
+        use serde_json::json;
+        let (field, value) = match self {
+            Self::Claude if model.starts_with("claude-sonnet-5-5") => {
+                // Sonnet 5.5 使用 between_tools 关闭回答前的思考；本应用不向模型提供工具。
+                ("thinking", json!({"type": "between_tools"}))
+            }
+            Self::Claude | Self::Deepseek | Self::Doubao | Self::Kimi | Self::Zhipu => {
+                ("thinking", json!({"type": "disabled"}))
+            }
+            Self::Bailian => ("enable_thinking", json!(false)),
+            Self::Openrouter => ("reasoning", json!({"enabled": false})),
+            Self::Openai | Self::Gemini | Self::Ollama | Self::Custom => ("reasoning_effort", json!("none")),
+        };
+        body[field] = value;
+    }
+
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Openai => "https://api.openai.com/v1",
@@ -102,7 +120,7 @@ impl LlmProvider {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Openai => "gpt-5.4-mini",
-            Self::Claude => "claude-opus-5-5",
+            Self::Claude => "claude-sonnet-5-5",
             Self::Deepseek => "deepseek-v4-flash",
             Self::Doubao => "doubao-seed-2-0-mini-260428",
             Self::Bailian => "qwen3.6-flash",

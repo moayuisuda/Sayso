@@ -84,7 +84,7 @@ impl Drop for Trace {
     }
 }
 
-/// 连接服务，按序发送音频；音频通道关闭后发送结束帧，等待最终结果。
+/// 首段音频到达后连接服务，按序发送音频；音频通道关闭后发送结束帧，等待最终结果。
 pub(super) async fn run(
     wire: impl Wire,
     audio: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -104,6 +104,11 @@ async fn exchange(
     partial: PartialSink,
     trace: &mut Trace,
 ) -> Result<String, CoreError> {
+    // 快速松键时采集可能尚未产生任何 PCM。空录音正常结束，不创建云端空识别任务。
+    let Some(first_chunk) = audio.recv().await else {
+        trace.audio_ended = Some(Instant::now());
+        return Ok(String::new());
+    };
     // 关闭 Nagle：每 100ms 一帧音频的尾段不能被攒包延迟，否则实时字幕明显滞后。
     let (socket, _) =
         tokio_tungstenite::connect_async_with_config(wire.request()?, None, true).await.map_err(server_error)?;
@@ -113,10 +118,16 @@ async fn exchange(
     let ready_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 
     let mut audio_open = true;
+    let mut first_chunk = Some(first_chunk);
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(ready_deadline), if !wire.is_ready() => return Err(server_error("recognition task did not start within 10 seconds")),
-            chunk = audio.recv(), if audio_open && wire.is_ready() => {
+            chunk = async {
+                match first_chunk.take() {
+                    Some(pcm) => Some(pcm),
+                    None => audio.recv().await,
+                }
+            }, if audio_open && wire.is_ready() => {
                 let messages = match chunk {
                     Some(pcm) => {
                         trace.audio_chunks += 1;
@@ -194,6 +205,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn empty_recording_finishes_without_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let feed = crate::asr::AudioFeed(sender);
+        let recognition = tokio::spawn(run(GatedWire { url, ready: false }, receiver, std::sync::Arc::new(|_| {})));
+        feed.send(Vec::new());
+        assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+        drop(feed);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), recognition).await.unwrap().unwrap().unwrap(), "");
+    }
+
     /// 即使用户在任务确认前已经结束录音，也不能提前送音频或丢掉队列里的尾部数据。
     #[tokio::test]
     async fn queues_audio_and_finish_until_the_server_confirms_readiness() {
@@ -206,11 +230,13 @@ mod tests {
             assert!(tokio::time::timeout(Duration::from_millis(80), socket.next()).await.is_err());
             socket.send(Message::text("ready")).await.unwrap();
             assert_eq!(socket.next().await.unwrap().unwrap(), Message::binary(vec![1, 2, 3, 4]));
+            assert_eq!(socket.next().await.unwrap().unwrap(), Message::binary(vec![5, 6, 7, 8]));
             assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("finish"));
             socket.send(Message::text("done")).await.unwrap();
         });
         let (sender, receiver) = mpsc::unbounded_channel();
         sender.send(vec![1, 2, 3, 4]).unwrap();
+        sender.send(vec![5, 6, 7, 8]).unwrap();
         drop(sender);
         assert_eq!(
             run(GatedWire { url, ready: false }, receiver, std::sync::Arc::new(|_| {})).await.unwrap(),

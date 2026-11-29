@@ -21,9 +21,7 @@ pub(super) async fn complete(
         "system": system,
         "messages": [{"role": "user", "content": user}],
     });
-    if let Some(effort) = endpoint.reasoning.anthropic_effort() {
-        body["output_config"] = json!({"effort": effort});
-    }
+    endpoint.provider.disable_thinking(&endpoint.model, &mut body);
     // 支持服务端回退的模型在拒答时按拒答类别自动切换到可回答的模型。
     if supports_server_side_fallback(&endpoint.model) {
         request = request.header("anthropic-beta", "server-side-fallback-2026-07-01");

@@ -169,8 +169,6 @@ internal sealed partial class SettingsWindow
         }
         rows.Add(Controls.Row("Base URL", SettingField("llmBaseUrl")));
         rows.Add(Controls.Row(L("模型", "Model"), SettingField("llmModel")));
-        rows.Add(Controls.Row(L("思考强度", "Reasoning"), SettingChoice("llmReasoning", [("modelDefault", L("模型默认", "Model default")), ("none", L("关闭（最快）", "Off (fastest)")), ("low", L("低", "Low")), ("medium", L("中", "Medium")), ("high", L("高", "High"))]),
-            L("仅混说时调用模型。翻译短句可关闭思考；若服务不支持该参数，请选择模型默认。", "Only mixed language input calls the model. Turn reasoning off for short translations, or use Model default if unsupported.")));
         var output = Controls.OptionalText();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(output, "TranslationTestFeedback");
         var test = Controls.Button(L("测试翻译", "Run test"), () => { });

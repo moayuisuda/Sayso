@@ -12,6 +12,7 @@ internal sealed class WindowsPlatform(DispatcherQueue dispatcher) : IDisposable
     private readonly SpeechSynthesizer speech = new();
     private readonly object speechLock = new();
     private AudioRecorder? audio;
+    private ClipboardBackup? clipboardBackup;
     public float AudioLevel => audio?.Level ?? 0;
     private readonly ConcurrentDictionary<ulong, CancellationTokenSource> operations = new();
     public event Action<string, JsonNode?>? Changed;
@@ -28,6 +29,8 @@ internal sealed class WindowsPlatform(DispatcherQueue dispatcher) : IDisposable
             case "startAudio":
                 audio ??= new AudioRecorder(Core.PushAudio);
                 audio.Start();
+                // 与识别、翻译并行准备；译文交付时不再等待剪贴板备份。
+                Interlocked.Exchange(ref clipboardBackup, ClipboardBackup.Start())?.Dispose();
                 return null;
             case "stopAudio": audio?.Stop(); return null;
             case "frontmostApp":
@@ -45,6 +48,7 @@ internal sealed class WindowsPlatform(DispatcherQueue dispatcher) : IDisposable
                 return null;
             case "stopSpeaking": lock (speechLock) speech.SpeakAsyncCancelAll(); return null;
             case "sessionChanged": case "settingsChanged": case "extensionsChanged": case "storeChanged": case "updateAvailable":
+                if (method == "sessionChanged" && args?["kind"]?.GetValue<string>() == "idle") DiscardClipboardBackup();
                 var snapshot = args?.DeepClone();
                 dispatcher.TryEnqueue(() => Changed?.Invoke(method, snapshot));
                 return null;
@@ -62,17 +66,21 @@ internal sealed class WindowsPlatform(DispatcherQueue dispatcher) : IDisposable
         _ = ExecuteOperation();
         async Task ExecuteOperation()
         {
+            if (method == "readSelection") DiscardClipboardBackup();
+            using var backup = method == "insertText"
+                ? Interlocked.Exchange(ref clipboardBackup, null) ?? ClipboardBackup.Start()
+                : method == "readSelection" ? ClipboardBackup.Start() : null;
             JsonObject response;
             try
             {
                 var result = await OnUI(async () =>
                 {
                     cancellation.Token.ThrowIfCancellationRequested();
-                    if (method == "readSelection") return JsonValue.Create(await ClipboardService.ReadSelection(cancellation.Token));
+                    if (method == "readSelection") return JsonValue.Create(await ClipboardService.ReadSelection(cancellation.Token, backup));
                     if (method == "insertText")
                     {
                         var destination = args!["destination"]?["id"]?.GetValue<string>();
-                        var delivery = await ClipboardService.Insert(args["text"]!.GetValue<string>(), destination is null ? 0 : (nint)long.Parse(destination), cancellation.Token);
+                        var delivery = await ClipboardService.Insert(args["text"]!.GetValue<string>(), destination is null ? 0 : (nint)long.Parse(destination), cancellation.Token, backup);
                         if (delivery == "copiedToClipboard")
                             App.Log($"Text insertion not performed: destination={destination ?? "none"}, foreground={NativeMethods.GetForegroundWindow()}.");
                         return JsonValue.Create(delivery);
@@ -132,7 +140,9 @@ internal sealed class WindowsPlatform(DispatcherQueue dispatcher) : IDisposable
     public void Stop()
     {
         audio?.Stop();
+        DiscardClipboardBackup();
         foreach (var operation in operations.Values) operation.Cancel();
     }
-    public void Dispose() { audio?.Dispose(); lock (speechLock) speech.Dispose(); }
+    private void DiscardClipboardBackup() => Interlocked.Exchange(ref clipboardBackup, null)?.Dispose();
+    public void Dispose() { DiscardClipboardBackup(); audio?.Dispose(); lock (speechLock) speech.Dispose(); }
 }

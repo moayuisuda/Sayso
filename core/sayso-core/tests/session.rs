@@ -286,16 +286,44 @@ fn block_ids(surface: &SurfaceView, source: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn empty_recording_returns_to_idle_without_requests_or_output() {
+    let (_data, core, platform, observer, server) = fixture(None);
+    for send_empty_frame in [false, true] {
+        core.trigger(SPEECH);
+        if send_empty_frame {
+            core.push_audio(Vec::new());
+        }
+        core.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(core.session_state(), SessionState::Idle) {
+            assert!(Instant::now() < deadline, "empty recording did not finish: {:?}", core.session_state());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    assert!(platform.inserted.lock().unwrap().is_empty());
+    assert!(platform.spoken.lock().unwrap().is_empty());
+    assert!(!observer.states.lock().unwrap().iter().any(|state| matches!(state, SessionState::Presenting { .. })));
+}
+
 fn status_message(surface: &SurfaceView, source: &str) -> String {
     let section = surface.sections.iter().find(|section| section.source_id == source).expect("section exists");
-    section.blocks.iter().find_map(|item| match &item.block.content {
-        BlockContent::Status { message, .. } => Some(message.clone()),
-        _ => None,
-    }).expect("status block exists")
+    section
+        .blocks
+        .iter()
+        .find_map(|item| match &item.block.content {
+            BlockContent::Status { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("status block exists")
 }
 
 fn output_text(surface: &SurfaceView) -> String {
-    let block = surface.sections.iter().find(|section| section.source_id == "sayso.app")
+    let block = surface
+        .sections
+        .iter()
+        .find(|section| section.source_id == "sayso.app")
         .and_then(|section| section.blocks.iter().find(|item| item.block.id == "output"))
         .expect("Sayso output block exists");
     let BlockContent::Text { runs, .. } = &block.block.content else { panic!("expected output text") };
@@ -377,9 +405,7 @@ fn speech_flow_inserts_transcript_into_the_triggering_app() {
     core.trigger(SPEECH);
     assert_eq!(
         core.session_state(),
-        SessionState::Recording {
-            partial: String::new(), command: "语音输入".into(), shortcut: SPEECH
-        }
+        SessionState::Recording { partial: String::new(), command: "语音输入".into(), shortcut: SPEECH }
     );
     core.push_audio(vec![0; 16000]);
     core.stop();
@@ -506,12 +532,8 @@ fn closing_a_surface_stops_its_shell() {
     core.dismiss_surface(surface.id);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let result = core
-            .extensions()
-            .into_iter()
-            .find(|extension| extension.manifest.id == "test.shell")
-            .unwrap()
-            .last_result;
+        let result =
+            core.extensions().into_iter().find(|extension| extension.manifest.id == "test.shell").unwrap().last_result;
         if let Some(result) = result {
             assert!(
                 matches!(result.status, sayso_core::plugin::RunStatus::Failed { ref message } if message.contains("cancelled")),
@@ -603,7 +625,8 @@ fn toggling_a_speech_shortcut_stops_the_recording() {
     core.push_audio(vec![0; 16000]);
     core.toggle(SPEECH);
 
-    let surface = wait_for_surface(&core, |surface| !surface.working && !block_ids(surface, "test.glossary").is_empty());
+    let surface =
+        wait_for_surface(&core, |surface| !surface.working && !block_ids(surface, "test.glossary").is_empty());
     assert_eq!(status_message(&surface, "test.echo"), "speech: I have a 苹果.");
     assert!(!block_ids(&surface, "sayso.dictation").is_empty());
     let inserted = platform.inserted.lock().unwrap();

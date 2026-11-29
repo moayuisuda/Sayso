@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::asr::source;
 use crate::l10n::tr;
-use crate::llm::{Endpoint, LlmProvider, ReasoningLevel};
+use crate::llm::{Endpoint, LlmProvider};
 use crate::protocol::{InputSource, Language, LanguagePair};
 use crate::store::write_atomically;
 
@@ -100,7 +100,6 @@ pub struct Settings {
     pub llm_provider: LlmProvider,
     pub llm_base_url: String,
     pub llm_model: String,
-    pub llm_reasoning: ReasoningLevel,
     pub enabled_extensions: Vec<String>,
 }
 
@@ -128,7 +127,6 @@ impl Settings {
             llm_provider: llm,
             llm_base_url: llm.default_base_url().into(),
             llm_model: llm.default_model().into(),
-            llm_reasoning: ReasoningLevel::ModelDefault,
             enabled_extensions: vec![
                 SPEECH_TRANSLATE_ID.into(),
                 SELECTION_TRANSLATE_ID.into(),
@@ -229,13 +227,7 @@ pub fn llm_endpoint(settings: &Settings, secrets: &Secrets) -> Option<Endpoint> 
     {
         return None;
     }
-    Some(Endpoint {
-        wire_format: provider.wire_format(),
-        base_url: settings.llm_base_url.clone(),
-        api_key,
-        model: settings.llm_model.clone(),
-        reasoning: settings.llm_reasoning,
-    })
+    Some(Endpoint { provider, base_url: settings.llm_base_url.clone(), api_key, model: settings.llm_model.clone() })
 }
 
 pub fn load(path: &PathBuf, defaults: PlatformDefaults) -> Settings {

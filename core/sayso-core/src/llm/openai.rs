@@ -20,9 +20,7 @@ pub(super) async fn complete(
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "stream": false,
     });
-    if let Some(effort) = endpoint.reasoning.openai_effort() {
-        body["reasoning_effort"] = effort.into();
-    }
+    endpoint.provider.disable_thinking(&endpoint.model, &mut body);
     let response = post_json(request, body).await?;
     response["choices"][0]["message"]["content"]
         .as_str()

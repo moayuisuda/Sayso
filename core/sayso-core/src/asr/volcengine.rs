@@ -19,6 +19,7 @@ const FULL_CLIENT_REQUEST: u8 = 0b0001;
 const AUDIO_ONLY_REQUEST: u8 = 0b0010;
 const SERVER_RESPONSE: u8 = 0b1001;
 const SERVER_ERROR: u8 = 0b1111;
+const NO_AUDIO_RECEIVED: usize = 45_000_002;
 
 const FLAG_NONE: u8 = 0b0000;
 const FLAG_POSITIVE_SEQUENCE: u8 = 0b0001;
@@ -135,7 +136,7 @@ fn decode(bytes: &[u8]) -> Result<Response, String> {
     let compression = bytes[2] & 0x0F;
 
     if message_type == SERVER_ERROR {
-        return Err(server_error_message(bytes, header_length));
+        return server_error_response(bytes, header_length);
     }
     if message_type != SERVER_RESPONSE {
         return Err(malformed());
@@ -171,15 +172,18 @@ fn decode(bytes: &[u8]) -> Result<Response, String> {
 }
 
 /// 错误帧：头 + 4 字节错误码 + 4 字节长度 + UTF-8 错误信息。
-fn server_error_message(bytes: &[u8], header_length: usize) -> String {
+fn server_error_response(bytes: &[u8], header_length: usize) -> Result<Response, String> {
     let fallback = || "Volcengine server error".to_string();
     let (Some(code), Some(size)) = (read_u32(bytes, header_length), read_u32(bytes, header_length + 4)) else {
-        return fallback();
+        return Err(fallback());
     };
     let start = header_length + 8;
-    match bytes.get(start..start + size) {
-        Some(message) => format!("{} ({code})", String::from_utf8_lossy(message)),
-        None => fallback(),
+    let message = bytes.get(start..start + size).ok_or_else(fallback)?;
+    if code == NO_AUDIO_RECEIVED {
+        // 已发送静音或空尾帧时，服务也可能以错误帧表示无音频；属于空结果，不是识别故障。
+        Ok(Response { text: String::new(), is_final: true })
+    } else {
+        Err(format!("{} ({code})", String::from_utf8_lossy(message)))
     }
 }
 
@@ -217,6 +221,14 @@ fn is_cjk_punctuation(c: char) -> bool {
 mod tests {
     use super::*;
 
+    fn error_frame(code: u32, message: &[u8]) -> Vec<u8> {
+        let mut data = vec![0b0001_0001, SERVER_ERROR << 4, 0, 0];
+        data.extend_from_slice(&code.to_be_bytes());
+        data.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        data.extend_from_slice(message);
+        data
+    }
+
     fn response_frame(flags: u8, payload: &str) -> Vec<u8> {
         let mut data = vec![0b0001_0001, SERVER_RESPONSE << 4 | flags, SERIALIZATION_JSON << 4, 0];
         if flags == FLAG_POSITIVE_SEQUENCE || flags == FLAG_NEGATIVE_SEQUENCE {
@@ -240,18 +252,28 @@ mod tests {
     #[test]
     fn reports_server_errors() {
         let message = b"quota exceeded";
-        let mut data = vec![0b0001_0001, SERVER_ERROR << 4, 0, 0];
-        data.extend_from_slice(&45000001u32.to_be_bytes());
-        data.extend_from_slice(&(message.len() as u32).to_be_bytes());
-        data.extend_from_slice(message);
+        let data = error_frame(45000001, message);
         assert_eq!(decode(&data), Err("quota exceeded (45000001)".into()));
+    }
+
+    #[test]
+    fn no_audio_is_an_empty_final_result_but_malformed_frames_remain_errors() {
+        use streaming::Wire as _;
+        let mut data = error_frame(45_000_002, br#"{"error":"No audio was received for recognition."}"#);
+        let mut wire = Wire::new("key".into(), "model".into(), String::new());
+        assert!(
+            matches!(wire.receive(Message::binary(data.clone())).unwrap(), Update::Finished(text) if text.is_empty())
+        );
+        data.pop();
+        assert!(decode(&data).is_err());
     }
 
     #[test]
     fn sends_the_user_context_as_a_serialized_dialog_context() {
         use streaming::Wire as _;
         let payload = |context: &str| {
-            let Message::Binary(data) = Wire::new("key".into(), "model".into(), context.into()).opening_message().unwrap()
+            let Message::Binary(data) =
+                Wire::new("key".into(), "model".into(), context.into()).opening_message().unwrap()
             else {
                 panic!("expected a binary frame")
             };

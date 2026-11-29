@@ -57,6 +57,9 @@ pub struct AudioFeed(mpsc::UnboundedSender<Vec<u8>>);
 
 impl AudioFeed {
     pub fn send(&self, pcm: Vec<u8>) {
+        if pcm.is_empty() {
+            return;
+        }
         // 识别已提前结束（如连接失败）时通道已关闭，结果由 finish 返回。
         let _ = self.0.send(pcm);
     }
@@ -71,7 +74,7 @@ pub struct Recognition {
 }
 
 impl Recognition {
-    /// 立即开始连接识别服务；连接建立前到达的音频留在通道中，连接后按序发送，不会吞掉开头。
+    /// 立即启动识别任务；首段音频到达后建立连接，期间的音频按序缓冲，空录音不发起请求。
     pub fn start(runtime: &Handle, config: AsrConfig, http: reqwest::Client, partial: PartialSink) -> Self {
         let (audio, chunks) = mpsc::unbounded_channel();
         let (sender, result) = oneshot::channel();

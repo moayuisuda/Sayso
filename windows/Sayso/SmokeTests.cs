@@ -49,8 +49,11 @@ internal static class SmokeTests
             }
             finally { await saved.Restore(); }
         });
-        await Check("Native clipboard preserves text, file lists and binary formats without overwriting newer copies", ClipboardChecks.MixedFormatsAndConcurrentCopy);
-        await Check("Bitmap clipboard preserves its raw image while pasting into a real input", ClipboardChecks.InsertOverBitmap);
+        await Check("Unreadable delayed formats do not block mixed-format restoration or overwrite newer copies", ClipboardChecks.MixedFormatsAndConcurrentCopy);
+        await Check("Unreadable delayed formats do not block real input or raw bitmap restoration", ClipboardChecks.InsertOverBitmap);
+        await Check("Pending or failed backups do not delay delivery or selection, and cancellation still propagates", ClipboardChecks.BackupFailureDoesNotBlockDelivery);
+        await Check("Prepared clipboard backups are discarded when the user copies during translation", ClipboardChecks.PreparedBackupDoesNotRestoreStaleContents);
+        await Check("Clipboard restoration failure does not turn a successful paste into an input failure", ClipboardChecks.RestoreFailureDoesNotFailInsertion);
         await Check("Core exposes all services and builtin extensions", async () =>
         {
             if ((await core.Call("asrSources"))!.AsArray().Count != 4) throw new Exception("Expected four ASR services.");
@@ -133,10 +136,16 @@ internal static class SmokeTests
         await Check("WASAPI capture and 16 kHz PCM conversion", async () =>
         {
             var received = 0;
-            using var recorder = new AudioRecorder((_, length) => Interlocked.Add(ref received, length));
+            var firstPacket = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var recorder = new AudioRecorder((_, length) =>
+            {
+                Interlocked.Add(ref received, length);
+                if (length > 0) firstPacket.TrySetResult();
+            });
             await Task.Run(recorder.Start);
-            await Task.Delay(500);
-            await Task.Run(recorder.Stop);
+            // 设备启动时延由驱动决定；验证真实首包到达，而不是假定 500ms 内必然完成启动。
+            try { await firstPacket.Task.WaitAsync(TimeSpan.FromSeconds(3)); }
+            finally { await Task.Run(recorder.Stop); }
             if (received == 0 || received % 2 != 0) throw new Exception($"Invalid PCM delivery: {received} bytes.");
         });
         await Check("Cancelling a selection propagates across the asynchronous native boundary", async () =>

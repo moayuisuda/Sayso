@@ -2,7 +2,7 @@
   "schemaVersion": 5,
   "id": "sayso.context",
   "name": "应用背景 / App Context",
-  "description": "按当前应用提供背景，让语音识别与翻译的专业词汇更准确。写明你的身份、常说的领域或常用词即可 / Give the speech and translation models a background for each app so domain terms come out right",
+  "description": "按当前应用提供背景，帮助语音识别理解专业词汇，并按翻译用途与表达偏好调整措辞。可填写身份、领域、常用词、用途或风格要求 / Give each app context for speech recognition terminology and translation purpose, wording and style preferences",
   "main": "main.js",
   "events": ["focus"],
   "capabilities": ["store", "context"],

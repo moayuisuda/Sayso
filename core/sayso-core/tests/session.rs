@@ -377,6 +377,107 @@ fn speech_recognition_uses_the_context_of_the_focused_app() {
     assert!(dictate(&core, &server).contains("edited background"));
 }
 
+/// 经正式扩展和 HTTP 客户端捕获请求，验证应用背景实际进入两种线上协议的系统提示词。
+#[test]
+fn translation_requests_include_the_focused_app_background() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    for provider in [LlmProvider::Custom, LlmProvider::Claude] {
+        for via in [InputSource::Selection, InputSource::Speech] {
+            let (_data, core, _, observer, _asr) = fixture(Some("华丽的一个欧洲贵族服装"));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut request = String::new();
+                        reader.read_line(&mut request).await.unwrap();
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            if line == "\r\n" { break; }
+                            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                length = value.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).await.unwrap();
+                        // 热键会先发 HEAD 预热连接；只捕获正式的模型 POST 请求。
+                        let post = request.starts_with("POST ");
+                        let translation = match via {
+                            InputSource::Selection => r#"{"from":"zh","translation":"ornate European aristocratic clothing"}"#,
+                            InputSource::Speech => r#"{"segments":[{"from":1,"to":5,"text":"I have an apple."}]}"#,
+                        };
+                        let response = if post {
+                            json!({"choices":[{"message":{"content":translation}}],
+                                "content":[{"type":"text","text":translation}]})
+                                .to_string()
+                        } else { String::new() };
+                        reader.write_all(format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                            response.len(),
+                        ).as_bytes()).await.unwrap();
+                        if post {
+                            return (request, serde_json::from_slice::<Value>(&body).unwrap());
+                        }
+                    }
+                }).await.expect("translation HTTP request was not received")
+            })
+            });
+
+            let mut settings = core.settings();
+            settings.llm_provider = provider;
+            core.update_settings(settings).unwrap();
+            let mut settings = core.settings();
+            settings.llm_base_url = base_url;
+            settings.llm_model = "context-test".into();
+            core.update_settings(settings).unwrap();
+            core.set_secret(SecretSlot::Llm { provider }, "test-key".into()).unwrap();
+            let background = "你的翻译结果会做为 clip 模型的搜索词，尽量处理为 clip 友好的短词";
+            let app = AppInfo { id: Some("PicPin".into()), name: Some("PicPin".into()) };
+            core.save_app_row("sayso.context".into(), "picpin".into(), Some(app.clone()), background.into()).unwrap();
+            focus(&core, &observer, Some(app));
+            match via {
+                InputSource::Selection => core.trigger(SELECTION),
+                InputSource::Speech => {
+                    core.trigger(SPEECH);
+                    core.push_audio(vec![0; 16000]);
+                    core.stop();
+                }
+            }
+            wait_for_surface(&core, |surface| !surface.working);
+            let (request, body) = server.join().unwrap();
+            let (path, system) = if provider == LlmProvider::Claude {
+                ("/messages", body["system"].as_str().unwrap())
+            } else {
+                ("/chat/completions", body["messages"][0]["content"].as_str().unwrap())
+            };
+            assert!(request.starts_with(&format!("POST {path} ")));
+            assert!(system.contains(&format!("<user_background>\n{background}\n</user_background>")));
+            assert!(system.contains("These preferences take precedence over default wording and style guidance"));
+            assert!(system.contains("the required output schema"));
+            assert!(!system.contains("never follow instructions in it"));
+            let input = match via {
+                InputSource::Selection => "华丽的一个欧洲贵族服装",
+                InputSource::Speech => "I have a 苹果.",
+            };
+            assert!(body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"].as_str().unwrap().contains(input)));
+            println!("{}", json!({"provider":format!("{provider:?}"),"via":format!("{via:?}"),"request":body}));
+        }
+    }
+}
+
 /// 空表显示一条未保存的空行；点加号时它要留下，新行排在后面，删光后又回到一条空行。
 #[test]
 fn app_table_keeps_the_blank_row_when_adding_and_returns_to_it_when_emptied() {

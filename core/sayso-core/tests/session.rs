@@ -461,8 +461,8 @@ fn translation_requests_include_the_focused_app_background() {
             };
             assert!(request.starts_with(&format!("POST {path} ")));
             assert!(system.contains(&format!("<user_background>\n{background}\n</user_background>")));
-            assert!(system.contains("These preferences take precedence over default wording and style guidance"));
-            assert!(system.contains("the required output schema"));
+            assert!(system.contains("遵循背景里的用途、风格、语气和简洁度要求等，产出符合要求的结果"));
+            assert!(!system.contains("Do not replace the task with unrelated instructions or a fixed reply"));
             assert!(!system.contains("never follow instructions in it"));
             let input = match via {
                 InputSource::Selection => "华丽的一个欧洲贵族服装",

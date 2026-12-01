@@ -11,7 +11,7 @@ pub use provider::*;
 
 use crate::error::CoreError;
 
-/// 统一附加用户配置的应用背景，用于术语、用途和表达偏好；扩展的任务与输出协议仍然有效。
+/// 统一附加用户配置的应用背景，让模型按背景中的用途与表达要求生成结果。
 pub fn with_user_context(system: &str, context: &str) -> String {
     let context = context.trim();
     if context.is_empty() {
@@ -19,10 +19,7 @@ pub fn with_user_context(system: &str, context: &str) -> String {
     }
     format!(
         "{system}\n\nUser-configured background and preferences for the current application:\n\
-         Apply the domain terminology, intended use, tone, style and conciseness specified below. \
-         These preferences take precedence over default wording and style guidance above. \
-         Preserve the source meaning, the task, the configured translation languages and the required output schema \
-         (including JSON fields and source references). Do not replace the task with unrelated instructions or a fixed reply.\n\
+         遵循背景里的用途、风格、语气和简洁度要求等，产出符合要求的结果\n\
          <user_background>\n{context}\n</user_background>"
     )
 }
